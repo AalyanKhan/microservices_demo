@@ -8,14 +8,17 @@ services:
       - productcatalogservice
       - recommendationservice
       - adservice
+      - currencyservice
     environment:
       - PORT=8080
       - PRODUCT_CATALOG_SERVICE_ADDR=productcatalogservice:3550
+      - CURRENCY_SERVICE_ADDR=currencyservice:7000
       - CART_SERVICE_ADDR=cartservice:7070
       - RECOMMENDATION_SERVICE_ADDR=recommendationservice:8080
       - SHIPPING_SERVICE_ADDR=shippingservice:50051
       - CHECKOUT_SERVICE_ADDR=checkoutservice:5050
       - AD_SERVICE_ADDR=adservice:9555
+      - SHOPPING_ASSISTANT_SERVICE_ADDR=localhost:8080
       - ENABLE_PROFILER=false
 
   cartservice:
@@ -32,7 +35,7 @@ services:
     image: redis:alpine
     ports:
       - "6379"
-  # ... rest of your services (already correctly indented)
+
   productcatalogservice:
     build: ./productcatalogservice
     environment:
@@ -42,11 +45,13 @@ services:
     build: ./currencyservice
     environment:
       - PORT=7000
+      - DISABLE_PROFILER=1
 
   paymentservice:
     build: ./paymentservice
     environment:
       - PORT=50051
+      - DISABLE_PROFILER=1
 
   shippingservice:
     build: ./shippingservice
@@ -72,8 +77,11 @@ services:
 
   recommendationservice:
     build: ./recommendationservice
+    depends_on:
+      - productcatalogservice
     environment:
       - PORT=8080
+      - PRODUCT_CATALOG_SERVICE_ADDR=productcatalogservice:3550
       - DISABLE_PROFILER=true
 
   adservice:

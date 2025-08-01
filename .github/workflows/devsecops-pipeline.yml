@@ -1,0 +1,581 @@
+name: DevSecOps Pipeline
+
+on:
+  push:
+    branches:
+      - main
+      - master
+  pull_request:
+
+permissions:
+  contents: read
+  security-events: write
+  packages: write
+
+jobs:
+  detect_changes:
+    name: Detect Service Changes
+    runs-on: ubuntu-latest
+    outputs:
+      adservice: ${{ steps.filter.outputs.adservice }}
+      cartservice: ${{ steps.filter.outputs.cartservice }}
+      checkoutservice: ${{ steps.filter.outputs.checkoutservice }}
+      currencyservice: ${{ steps.filter.outputs.currencyservice }}
+      emailservice: ${{ steps.filter.outputs.emailservice }}
+      frontend: ${{ steps.filter.outputs.frontend }}
+      loadgenerator: ${{ steps.filter.outputs.loadgenerator }}
+      paymentservice: ${{ steps.filter.outputs.paymentservice }}
+      productcatalogservice: ${{ steps.filter.outputs.productcatalogservice }}
+      recommendationservice: ${{ steps.filter.outputs.recommendationservice }}
+      shippingservice: ${{ steps.filter.outputs.shippingservice }}
+      shoppingassistantservice: ${{ steps.filter.outputs.shoppingassistantservice }}
+      any: ${{ steps.filter.outputs.any_changed }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Evaluate directory changes
+        id: filter
+        uses: dorny/paths-filter@v3
+        with:
+          filters: |
+            adservice:
+              - 'adservice/**'
+            cartservice:
+              - 'cartservice/**'
+            checkoutservice:
+              - 'checkoutservice/**'
+            currencyservice:
+              - 'currencyservice/**'
+            emailservice:
+              - 'emailservice/**'
+            frontend:
+              - 'frontend/**'
+            loadgenerator:
+              - 'loadgenerator/**'
+            paymentservice:
+              - 'paymentservice/**'
+            productcatalogservice:
+              - 'productcatalogservice/**'
+            recommendationservice:
+              - 'recommendationservice/**'
+            shippingservice:
+              - 'shippingservice/**'
+            shoppingassistantservice:
+              - 'shoppingassistantservice/**'
+            any_changed:
+              - 'adservice/**'
+              - 'cartservice/**'
+              - 'checkoutservice/**'
+              - 'currencyservice/**'
+              - 'emailservice/**'
+              - 'frontend/**'
+              - 'loadgenerator/**'
+              - 'paymentservice/**'
+              - 'productcatalogservice/**'
+              - 'recommendationservice/**'
+              - 'shippingservice/**'
+              - 'shoppingassistantservice/**'
+
+  sast:
+    name: Static Analysis (SAST)
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Run Semgrep security scan
+        uses: returntocorp/semgrep-action@v1
+        with:
+          config: p/ci
+          generateSarif: true
+        env:
+          SEMGREP_RULES: p/ci
+
+      - name: Upload Semgrep SARIF to code scanning
+        uses: github/codeql-action/upload-sarif@v3
+        with:
+          sarif_file: semgrep.sarif
+
+  container_scan:
+    name: Container & Dependency Scan
+    runs-on: ubuntu-latest
+    needs:
+      - sast
+      - detect_changes
+    env:
+      REGISTRY: ghcr.io
+      COMMIT_SHA: ${{ github.sha }}
+      OWNER: ${{ github.repository_owner }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        if: ${{ needs.detect_changes.outputs.any == 'true' }}
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to container registry
+        if: ${{ needs.detect_changes.outputs.any == 'true' && github.event_name == 'push' }}
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Trivy filesystem scan
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          scan-type: fs
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: No microservice changes detected
+        if: ${{ needs.detect_changes.outputs.any != 'true' }}
+        run: echo "No microservice directories changed. Skipping image-specific builds."
+
+      - name: Pull Mint toolkit image
+        if: ${{ needs.detect_changes.outputs.any == 'true' }}
+        run: docker pull mintoolkit/mint:latest
+
+      - name: Build adservice container image
+        if: ${{ needs.detect_changes.outputs.adservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/adservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./adservice/Dockerfile ./adservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy adservice image scan
+        if: ${{ needs.detect_changes.outputs.adservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/adservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push adservice image
+        if: ${{ needs.detect_changes.outputs.adservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/adservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build cartservice container image
+        if: ${{ needs.detect_changes.outputs.cartservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/cartservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./cartservice/src/Dockerfile ./cartservice/src
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy cartservice image scan
+        if: ${{ needs.detect_changes.outputs.cartservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/cartservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push cartservice image
+        if: ${{ needs.detect_changes.outputs.cartservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/cartservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build checkoutservice container image
+        if: ${{ needs.detect_changes.outputs.checkoutservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/checkoutservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./checkoutservice/Dockerfile ./checkoutservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy checkoutservice image scan
+        if: ${{ needs.detect_changes.outputs.checkoutservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/checkoutservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push checkoutservice image
+        if: ${{ needs.detect_changes.outputs.checkoutservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/checkoutservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build currencyservice container image
+        if: ${{ needs.detect_changes.outputs.currencyservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/currencyservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./currencyservice/Dockerfile ./currencyservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy currencyservice image scan
+        if: ${{ needs.detect_changes.outputs.currencyservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/currencyservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push currencyservice image
+        if: ${{ needs.detect_changes.outputs.currencyservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/currencyservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build emailservice container image
+        if: ${{ needs.detect_changes.outputs.emailservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/emailservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./emailservice/Dockerfile ./emailservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy emailservice image scan
+        if: ${{ needs.detect_changes.outputs.emailservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/emailservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push emailservice image
+        if: ${{ needs.detect_changes.outputs.emailservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/emailservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build frontend container image
+        if: ${{ needs.detect_changes.outputs.frontend == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/frontend
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./frontend/Dockerfile ./frontend
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy frontend image scan
+        if: ${{ needs.detect_changes.outputs.frontend == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/frontend:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push frontend image
+        if: ${{ needs.detect_changes.outputs.frontend == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/frontend
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build loadgenerator container image
+        if: ${{ needs.detect_changes.outputs.loadgenerator == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/loadgenerator
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./loadgenerator/Dockerfile ./loadgenerator
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy loadgenerator image scan
+        if: ${{ needs.detect_changes.outputs.loadgenerator == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/loadgenerator:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push loadgenerator image
+        if: ${{ needs.detect_changes.outputs.loadgenerator == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/loadgenerator
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build paymentservice container image
+        if: ${{ needs.detect_changes.outputs.paymentservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/paymentservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./paymentservice/Dockerfile ./paymentservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy paymentservice image scan
+        if: ${{ needs.detect_changes.outputs.paymentservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/paymentservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push paymentservice image
+        if: ${{ needs.detect_changes.outputs.paymentservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/paymentservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build productcatalogservice container image
+        if: ${{ needs.detect_changes.outputs.productcatalogservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/productcatalogservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./productcatalogservice/Dockerfile ./productcatalogservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy productcatalogservice image scan
+        if: ${{ needs.detect_changes.outputs.productcatalogservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/productcatalogservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push productcatalogservice image
+        if: ${{ needs.detect_changes.outputs.productcatalogservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/productcatalogservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build recommendationservice container image
+        if: ${{ needs.detect_changes.outputs.recommendationservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/recommendationservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./recommendationservice/Dockerfile ./recommendationservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy recommendationservice image scan
+        if: ${{ needs.detect_changes.outputs.recommendationservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/recommendationservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push recommendationservice image
+        if: ${{ needs.detect_changes.outputs.recommendationservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/recommendationservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build shippingservice container image
+        if: ${{ needs.detect_changes.outputs.shippingservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/shippingservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./shippingservice/Dockerfile ./shippingservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy shippingservice image scan
+        if: ${{ needs.detect_changes.outputs.shippingservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/shippingservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push shippingservice image
+        if: ${{ needs.detect_changes.outputs.shippingservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/shippingservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+      - name: Build shoppingassistantservice container image
+        if: ${{ needs.detect_changes.outputs.shoppingassistantservice == 'true' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/shoppingassistantservice
+        run: |
+          docker build -t ${IMAGE_NAME}:build-${COMMIT_SHA} -f ./shoppingassistantservice/Dockerfile ./shoppingassistantservice
+          docker run --rm -v /var/run/docker.sock:/var/run/docker.sock mintoolkit/mint:latest \
+            slim --target ${IMAGE_NAME}:build-${COMMIT_SHA} --tag ${IMAGE_NAME}:slim-${COMMIT_SHA}
+          docker image rm ${IMAGE_NAME}:build-${COMMIT_SHA}
+
+      - name: Trivy shoppingassistantservice image scan
+        if: ${{ needs.detect_changes.outputs.shoppingassistantservice == 'true' }}
+        uses: aquasecurity/trivy-action@v0.20.0
+        with:
+          image-ref: ${{ env.REGISTRY }}/${{ env.OWNER }}/shoppingassistantservice:slim-${{ env.COMMIT_SHA }}
+          format: table
+          ignore-unfixed: true
+          severity: HIGH,CRITICAL
+
+      - name: Push shoppingassistantservice image
+        if: ${{ needs.detect_changes.outputs.shoppingassistantservice == 'true' && github.event_name == 'push' }}
+        env:
+          IMAGE_NAME: ${{ env.REGISTRY }}/${{ env.OWNER }}/shoppingassistantservice
+        run: |
+          docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker tag ${IMAGE_NAME}:slim-${COMMIT_SHA} ${IMAGE_NAME}:latest
+          fi
+          docker push ${IMAGE_NAME}:${COMMIT_SHA}
+          if [ "${{ github.ref }}" = "refs/heads/main" ] || [ "${{ github.ref }}" = "refs/heads/master" ]; then
+            docker push ${IMAGE_NAME}:latest
+          fi
+
+  dast:
+    name: Dynamic Analysis (DAST)
+    runs-on: ubuntu-latest
+    needs: container_scan
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Start target service
+        run: docker compose -f docker-compose.yaml up -d frontend
+
+      - name: Wait for frontend to become healthy
+        run: |
+          for i in {1..30}; do
+            if curl -fsS http://localhost:8080/ >/dev/null; then
+              exit 0
+            fi
+            sleep 5
+          done
+          echo "Frontend service did not become ready in time" >&2
+          exit 1
+
+      - name: Prepare artifact directory
+        run: mkdir -p dast-report
+
+      - name: Run OWASP ZAP baseline scan
+        run: |
+          docker run --rm --network host \
+            -v "${{ github.workspace }}/dast-report:/zap/wrk" \
+            owasp/zap2docker-stable \
+            zap-baseline.py -t http://localhost:8080 -r zap-report.html -w zap-warnings.md -J zap-report.json -m 5
+
+      - name: Upload ZAP reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: zap-dast-report
+          path: dast-report
+
+      - name: Tear down services
+        if: always()
+        run: docker compose -f docker-compose.yaml down
+

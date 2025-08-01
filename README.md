@@ -6,11 +6,45 @@
 **Online Boutique** is a cloud-first microservices demo application.  The application is a
 web-based e-commerce app where users can browse items, add them to the cart, and purchase them.
 
+This fork keeps the Google Cloud sample intact while I use it as a hands-on sandbox for learning Docker and end-to-end DevSecOps practices.
+
 Google uses this application to demonstrate how developers can modernize enterprise applications using Google Cloud products, including: [Google Kubernetes Engine (GKE)](https://cloud.google.com/kubernetes-engine), [Cloud Service Mesh (CSM)](https://cloud.google.com/service-mesh), [gRPC](https://grpc.io/), [Cloud Operations](https://cloud.google.com/products/operations), [Spanner](https://cloud.google.com/spanner), [Memorystore](https://cloud.google.com/memorystore), [AlloyDB](https://cloud.google.com/alloydb), and [Gemini](https://ai.google.dev/). This application works on any Kubernetes cluster.
 
 If you’re using this demo, please **★Star** this repository to show your interest!
 
 **Note to Googlers:** Please fill out the form at [go/microservices-demo](http://go/microservices-demo).
+
+## DevSecOps Pipeline
+
+This fork adds a single GitHub Actions workflow (`.github/workflows/devsecops-pipeline.yml`) that wires security scans, conditional Docker builds, Mint-based slimming, and registry publishing into one DevSecOps-friendly pipeline.
+
+| Stage | What happens | Tooling |
+| ----- | ------------ | ------- |
+| Detect changes | Uses `dorny/paths-filter` to decide which microservice folders changed. | [dorny/paths-filter](https://github.com/dorny/paths-filter) |
+| SAST | Runs Semgrep with SARIF upload to GitHub code scanning. | [Semgrep](https://semgrep.dev/) |
+| Container build & scan | Rebuilds only the changed microservice images, slims them with Mint, scans each with Trivy, and pushes tags (`<sha>` and optionally `latest`) to GHCR. | [Trivy](https://aquasecurity.github.io/trivy/), [Mint](https://github.com/mintoolkit/mint) |
+| DAST | Spins up the frontend with Docker Compose and executes an OWASP ZAP baseline scan, archiving the report. | [OWASP ZAP](https://www.zaproxy.org/) |
+
+### Using the workflow
+
+- By default the workflow publishes to GitHub Container Registry under `ghcr.io/<owner>/<service>:<sha>` using the built-in `GITHUB_TOKEN`. If you prefer another registry, change the `REGISTRY`, login step, and tag logic.
+- Image builds are skipped when their folders have no changes; the Trivy filesystem scan still runs for dependency visibility.
+- Mint’s `slim` command runs inside the official container image (`mintoolkit/mint:latest`) to shrink the just-built image while retaining functionality, giving up to ~30× smaller hardened images for compiled workloads.[^mint]
+- To run the workflow locally, mirror the build and Mint steps from the `container_scan` job.
+
+[^mint]: [Mint toolkit](https://github.com/mintoolkit/mint)
+
+## Learning Docker with Online Boutique
+
+This Google Cloud microservices demo serves as the lab environment for my ongoing Docker learning journey. Each service contains its own Dockerfile, and the DevSecOps pipeline automates image build, slimming, scanning, and publication so I can experiment with container best practices end to end.
+
+### Visual tour
+
+![Checkout Screen](Online-Checkout-Screen.png)
+
+![Home Page](Online-Home-Page.png)
+
+![Service Architecture](architecture-diagram.png)
 
 ## Architecture
 
